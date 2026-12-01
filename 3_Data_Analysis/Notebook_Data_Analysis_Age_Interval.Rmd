@@ -1,0 +1,1011 @@
+---
+title: "Notebook_Data_Analysis_Age_Interval"
+author: "Lei Yue"
+date: "2026-12-01"
+output:
+  prettydoc::html_pretty:
+  theme: cayman
+  highlight: github
+---
+
+This notebook tests whether the results remain robust after adjusting for age (10-interval and developmental stage).
+
+**Special Note:** To enhance the readability and accessibility of this document, we have provided a concise explanation for the naming convention of data
+
+Journal\_: This prefix signifies data that has been coded and extracted from five mainstream Chinese journals.
+
+BTS\_: This indicates data sourced from large-scale international collaborations.
+
+H1\_: This indicates data use to test hypothesis 1.
+
+H2\_: This indicates data use to test hypothesis 2.
+
+H3\_: This indicates data use to test hypothesis 3.
+
+Census\_: This prefix represents Census data published by the National Bureau of Statistics of China.
+
+CFPS2018\_: This signifies data from the 2018 Chinese Family Panel Studies.
+
+The majority of data adhere to these naming conventions, with the prefixes typically followed by descriptive and comprehensible demographic variable names or other relevant terms to clarify the data content.
+
+Furthermore, if "Fig" appears in the data name, it signifies that the content represents a data visualization result. Similarly, the presence of "bayes" or "BF" indicates that the data or result pertains to the calculation of the Bayes factor.
+
+Now, I start to analysis data. and the first thing is load packages.
+
+# Install and Load packages
+```{r message=FALSE, warning=FALSE}
+rm(list = ls())
+
+if (!require("pacman")) install.packages("pacman")
+
+# use package "pacman" as loading R packages tools
+
+pacman::p_load("tidyverse","here","rio","purrr")
+pacman::p_load("geojsonsf","sf","RColorBrewer","ggspatial","patchwork","ggrepel","maps")
+pacman::p_load("truncnorm","BayesFactor", "gtools", "bruceR","ggokabeito")
+```
+
+
+And then, I loaded the data. The data primarily includes Census data, CFPS2018 data, Chinese journal coding data, and BTS data.
+
+
+# Load data
+## Load the data of stage 1, Chinese journals coding data, and BTS data
+```{r}
+load(here("3_Data_Analysis","3_1_Intermediate_Data","df_chinese_subj_rr_stage1.Rdata")) 
+
+# "df_chinese_subj_rr_stage1.Rdata" is Stage 1 data for the Registered Report, covering census6, census7, CFPS2018, PSA001.
+
+
+load(here("3_Data_Analysis","3_1_Intermediate_Data","Journal.Rdata")) 
+
+# "Stage2_Journal_Code.Rdata" includes Journal coding data, replaced articles coding data, and preprocessed data for "other age".
+
+
+load(here("3_Data_Analysis","3_1_Intermediate_Data","BTS_opendata.Rdata")) 
+load(here("3_Data_Analysis","3_1_Intermediate_Data","BTS_emaildata.Rdata")) 
+
+# "BTS_opendata.Rdata" include open‑access dataset (23 BTS datasets from public repositories e.g., OSF), coded BTS data and keyword metadata
+# "BTS_emaildata.Rdata" include email‑sourced dataset (4 datasets obtained directly from authors). These datasets are not publicly available.
+
+
+load(here("3_Data_Analysis","3_1_Intermediate_Data","Analyze_supporting_data.Rdata")) 
+
+#"Analyze_supporting_data" contains educational and regional data from census6 and census7, ShanghaiRanking data, country code data, and color data for regional plotting.
+
+
+## Here, I remove some data sets to reduce data set clutter.
+rm(df_regionCode)
+```
+
+
+## combine BTS opendata and emaildata
+```{r}
+BTS <- c(BTS_opendata,BTS_emaildata)
+
+BTS_edu_list <- c(BTS_edu_list_opendata,BTS_edu_list_emaildata)
+
+BTS_region <- c(BTS_region_opendata,BTS_region_emaildata)
+```
+
+
+## combine raw data and coding data of BTS
+```{r}
+BTS_coding <- BTS_coding %>% 
+  dplyr::filter(Coder == "final")
+
+for (i in seq_along(BTS)) {
+  
+  current_df <- BTS[[i]]
+  
+  merged_df <- merge(current_df, BTS_coding, by = "Article_Id", all.x = TRUE) 
+  BTS[[i]] <- merged_df
+  
+}
+
+## Process the target population of BTS_klein_et_al
+# BTS_list_name <- names(BTS)
+
+BTS[["BTS_Klein_et_al_2018_1"]]$Target_Population <- 2
+BTS[["BTS_Klein_et_al_2018_2"]]$Target_Population <- 2
+```
+
+
+Here, I used self-defined function in Stage1 to calculate Bayesian multinomial test.
+
+# Define a Func to calculate Bayesian multinomial test
+
+## Algorithm in R
+
+```         
+lbeta.xa <- sum(lgamma(alphas + counts)) - lgamma(sum(alphas + counts))
+lbeta.a  <- sum(lgamma(alphas)) - lgamma(sum(alphas))
+
+LogBFa0 <- (lbeta.xa-lbeta.a) + (0 - sum(counts * log(thetas))) 
+```
+
+Here, `alphas` defined the prior Dirichlet distribution, e.g., noninformative prior is a vector of $1$ s, `counts` are the observed frequencies.
+
+To use the algorithm in R, we defined a function here:
+
+```{r}
+BayesMultiNomial <- function(dataset, factor, observed, expected, default_prior = TRUE, prior = NA){
+  # datase - the input dataframe
+  # factor - column name of the factor,
+  # observed - column name of the column contains counts information for the observed,
+  # expected - column name of the column contains counts information for the expected,
+  # default_prior - whether use the default, defused prior
+  # prior - priors defined by users
+  
+  fact_level <- dataset %>% dplyr::select(all_of(factor)) %>% dplyr::pull()
+  observed_data <- dataset %>% dplyr::select(all_of(observed)) %>% dplyr::pull()
+  names(observed_data) <- fact_level
+  expected_data <- dataset %>% dplyr::select(all_of(expected)) %>% dplyr::pull()
+  n_levels <- length(observed_data)
+  
+  
+  if (default_prior & all(is.na(prior))) {
+    prior <- rep(1, n_levels)
+  } else{
+    if (is.character(prior)){
+      prior <- dataset %>% dplyr::select(all_of(prior)) %>% dplyr::pull()
+    } else if (is.array(prior)){
+      prior <-  prior
+    } else if (is.numeric(prior)){
+      prior <-  prior
+    } else{
+      print("prior much a column of the input data or a vector")
+    }
+  }
+  
+  alphas <- prior
+  counts <- observed_data
+  thetas <- expected_data
+  
+  if(sum(thetas) != 1) {
+    thetas <- thetas/sum(thetas)
+    }
+  
+  expected <- setNames(sum(counts)*thetas, names(counts))
+  
+  lbeta.xa <- sum(lgamma(alphas + counts)) - lgamma(sum(alphas + counts))
+  lbeta.a  <- sum(lgamma(alphas)) - lgamma(sum(alphas))
+
+  if (any(rowSums(cbind(thetas, counts)) == 0)) {
+    LogBFa0 <- (lbeta.xa-lbeta.a)
+  } else {
+     LogBFa0 <- (lbeta.xa-lbeta.a) + (0 - sum(counts * log(thetas))) 
+  }
+
+  BF <- data.frame(LogBFa0 = LogBFa0,
+                   BFa0    = exp(LogBFa0),
+                   BF0a    = 1/exp(LogBFa0))
+
+  return(list(BF       = BF,
+              expected = expected))
+  
+}
+```
+
+
+**Note:** For all analyses in this document, Log(BFa0) denotes the natural logarithm (ln) of BFa0, as specified in the custom function.
+
+
+At this point, I have completed the loading packages and data. Next, I conducted data analysis and visualization according to the logic of the written protocol.
+
+
+In this section, I tested the three main hypotheses of this study.
+
+# Test three hypotheses
+
+## Test the 1st hypothesis
+### Age
+```{r warning=FALSE}
+## Filter for information-rich key variables
+Journal <- df_stage2_Journal_Code2 %>% 
+  dplyr::filter(is.na(Remark1) & !grepl("重复",Remark2)) %>% 
+  dplyr::filter(!grepl("2",Subjects_Recruitment_Area)) 
+
+Journal_key_variable <- Journal %>% 
+  dplyr::select(Article_IDs,Study_Number,Subjects_Group_N,
+                Sample_Size,Target_Population_N,Sample_Type_N,
+                Gender,Male_Num,Female_Num,Age,M_age,SD_age,Other_age,
+                Subjects_Recruitment_Area,Remark1,Remark2,Remark3)
+
+
+Journal_age <- Journal_key_variable %>% 
+  dplyr::select(-c(7:9,14:17)) %>%  ## not select gender, remake and subjects recruitment area
+  dplyr::filter(Age == 1 & !is.na(Sample_Size)) %>% 
+  dplyr::filter(!is.na(M_age) & !is.na(SD_age))
+
+
+Journal_strings_age_newdata <- Journal_strings_age %>% 
+  dplyr::filter(!is.na(Sample_Size)) %>% 
+  dplyr::mutate_at(vars(4:9),as.numeric)
+
+
+## Filter M_age only have single values data
+Journal_single_age <- Journal_age %>% 
+  dplyr::filter(!grepl(";|:|：|,",M_age)) %>% 
+  dplyr::mutate_at(vars(4:9),as.numeric)
+
+
+## Some articles contain the mean (M) and standard deviation (SD) of ages, but they was coded in "Other_Age". The V1 version of the document is stored separately.
+Journal_otherage <- Journal_otherage %>% 
+  dplyr::mutate(Article_IDs = as.character(Article_IDs),
+                Study_Number = as.character(Study_Number)) %>% 
+  dplyr::rename(M_age = 8,SD_age = 9,Other_age = 10) %>% 
+  dplyr::filter(!is.na(SD_age))
+
+## Combining journal age data for three categories 
+Journal_age2 <- bind_rows(Journal_strings_age_newdata,Journal_single_age,Journal_otherage)
+
+
+sum(Journal_age2$Sample_Size)  ## 370328
+```
+
+
+Since raw data is not available for papers in Chinese journals, I simulated the raw data using the method used in the Stges 1 of registration report. It is then combined with BTS and compared with census data.
+
+
+I divided age into psychological developmental stages.
+```{r}
+Sim_Sens_mult_PsyStages <- function(Mean1, diff_age, SD1, sample_N=Sample_Size){
+  
+  
+  ageData_PsyStages <-  c(pnorm(17, mean = Mean1, sd = SD1) * sample_N,
+                          (pnorm(25, mean = Mean1, sd = SD1) - pnorm(17, mean = Mean1, sd = SD1)) *sample_N,
+                          (pnorm(40, mean = Mean1, sd = SD1) - pnorm(25, mean = Mean1, sd = SD1)) *sample_N,
+                           (pnorm(59, mean = Mean1, sd = SD1) - pnorm(40, mean = Mean1, sd = SD1)) *sample_N,
+                           (1 - pnorm(59, mean = Mean1, sd = SD1)) * sample_N)
+  
+    
+  # create a dataframe with ageData_PsyStages
+  Sim_agePsyStages_df <- setNames(data.frame(matrix(ncol = 2, nrow = 5)), c("ageBins", "sim1"))
+   Sim_agePsyStages_df$ageBins <- c("<=17", "18~25", "26~40", "41~59", ">=60")
+  Sim_agePsyStages_df$sim1[1:5] <- ageData_PsyStages
+  
+
+  return(Sim_agePsyStages_df)
+}
+```
+
+
+Meanwhile, I created func to process age data simulation in 10-year-old segment.
+```{r}
+Sim_Sens_mult_interval10 <- function(Mean2, diff_age2, SD2, sample_N2=Sample_Size){
+
+  
+
+  ageData_interval10 <-  c(pnorm(9, mean = Mean2, sd = SD2) * sample_N2,
+                           (pnorm(19, mean = Mean2, sd = SD2) - pnorm(9, mean = Mean2, sd = SD2)) *sample_N2,
+                           (pnorm(29, mean = Mean2, sd = SD2) - pnorm(19, mean = Mean2, sd = SD2)) *sample_N2,
+                           (pnorm(39, mean = Mean2, sd = SD2) - pnorm(29, mean = Mean2, sd = SD2)) *sample_N2,
+                           (pnorm(49, mean = Mean2, sd = SD2) - pnorm(39, mean = Mean2, sd = SD2)) *sample_N2,
+                           (pnorm(59, mean = Mean2, sd = SD2) - pnorm(49, mean = Mean2, sd = SD2)) *sample_N2,
+                           (1 - pnorm(59, mean = Mean2, sd = SD2)) * sample_N2  
+)
+  
+  
+    # create a dataframe with ageData1 and ageData2:
+  Sim_ageinterval10_df <- setNames(data.frame(matrix(ncol = 2, nrow = 7)), c("ageBins", "sim1"))
+    Sim_ageinterval10_df$ageBins <- c("<=9", "10~19", "20~29", "30~39", "40~49", "50~59", ">=60")
+  Sim_ageinterval10_df$sim1[1:7] <- ageData_interval10
+  
+  
+  return(Sim_ageinterval10_df)
+}
+```
+
+
+In the following part, I will calculate other age data based on different target population.The first is general population.
+
+
+PsyStages
+```{r}
+Journal_age_general <-  Journal_age2 %>%
+  dplyr::filter(Target_Population_N != 1)
+
+Journal_age_general_papernum <- Journal_age2 %>% 
+  dplyr::filter(Target_Population_N != 1) %>% 
+  dplyr::distinct(Article_IDs)
+
+Sim_Journal_age_PsyStages1_general <- lapply(1:nrow(Journal_age_general),function(i){
+  
+  Sim_Sens_mult_PsyStages(Mean1 = Journal_age_general$M_age[i],
+                diff_age = 0,
+                SD1 = Journal_age_general$SD_age[i],
+                sample_N = Journal_age_general$Sample_Size[i])
+  
+  })
+
+
+Sim_Journal_age_PsyStages2_general <- do.call(rbind,Sim_Journal_age_PsyStages1_general)
+
+
+Sim_Journal_age_PsyStages3_general <- Sim_Journal_age_PsyStages2_general %>% 
+  dplyr::group_by(ageBins) %>% 
+  dplyr::summarise(sim1 = round(sum(sim1,na.rm = TRUE))) %>% 
+  dplyr::ungroup() %>% 
+  dplyr::mutate(ageBins =factor(ageBins,
+                                 levels = c("<=17","18~25","26~40","41~59", ">=60")))
+```
+
+
+interval10
+```{r}
+Sim_Journal_age_interval101_general <- lapply(1:nrow(Journal_age_general),function(i){
+  
+  Sim_Sens_mult_interval10(Mean2 = Journal_age_general$M_age[i],
+                diff_age2 = 0,
+                SD2 = Journal_age_general$SD_age[i],
+                sample_N2 = Journal_age_general$Sample_Size[i])
+  
+  })
+
+
+Sim_Journal_age_interval102_general <- do.call(rbind,Sim_Journal_age_interval101_general)
+
+
+## Use simulation function to process data. 
+Sim_Journal_age_interval103_general <- Sim_Journal_age_interval102_general %>% 
+  dplyr::group_by(ageBins) %>% 
+  dplyr::summarise(sim1 = round(sum(sim1,na.rm = TRUE))) %>% 
+  dplyr::ungroup() %>% 
+  dplyr::mutate(ageBins =factor(ageBins,
+                                  levels = c("<=9", "10~19", "20~29", 
+                                             "30~39", "40~49", "50~59", ">=60")))
+```
+
+
+Process age for Bayesian multinomial test. First of all, I processed BTS CHN age in psychological development stages.
+```{r}
+BTS_age_PsyStages_list <- list()
+
+for(i in seq_along(BTS)){
+  
+  BTS_name <- names(BTS)[i]
+  
+  if("Age" %in% names(BTS[[i]])){
+    
+    BTS_age <- BTS[[i]] %>% 
+      dplyr::filter(!is.na(Age) & !is.na(ISO3)) %>% 
+      dplyr::mutate(Age = as.numeric(Age)) %>% 
+      dplyr::select(Article_Id,Age,Target_Population,ISO3) %>% 
+      dplyr::mutate(ageBins = cut(Age,
+                                 breaks = c(-Inf, 17.5, 25.5, 40.5, 59.5, Inf),
+                                 labels = c("<=17","18~25","26~40", "41~59", ">=60"),
+                                 levels = c("<=17","18~25","26~40", "41~59", ">=60")))
+  
+BTS_age_PsyStages_list[[BTS_name]] <- BTS_age
+  
+} else {  
+ 
+    cat(sprintf("Skipping '%s' because it does not contain a 'Age' column.\n", BTS_name))  
+  } 
+}
+
+
+## merge data.frame in list
+BTS_age_PsyStages <-  do.call(rbind,BTS_age_PsyStages_list)
+```
+
+
+Secondly, I processed BTS CHN age in 10-year-old segment.
+```{r}
+BTS_age_interval10_list <- list()
+
+for(i in seq_along(BTS)){
+  
+  BTS_name <- names(BTS)[i]
+  
+  if("Age" %in% names(BTS[[i]])){
+    
+    BTS_age <- BTS[[i]] %>% 
+      dplyr::filter(!is.na(Age) & !is.na(ISO3)) %>% 
+      dplyr::select(Article_Id,Age,Target_Population,ISO3) %>% 
+      dplyr::mutate(Age = as.numeric(Age)) %>% 
+      dplyr::mutate(ageBins = cut(Age,
+                                  breaks = c(-Inf, 9.5, 19.5, 29.5, 39.5, 49.5, 59.5, Inf),
+                                  labels = c( "<=9","10~19","20~29","30~39","40~49","50~59",">=60"),
+                                  levels = c("<=9","10~19","20~29","30~39","40~49","50~59",">=60")))
+  
+BTS_age_interval10_list[[BTS_name]] <- BTS_age
+  
+} else {  
+ 
+    cat(sprintf("Skipping '%s' because it does not contain a 'Age' column.\n", BTS_name))  
+  } 
+}
+
+
+## merge data.frame in list
+BTS_age_interval10 <-  do.call(rbind,BTS_age_interval10_list)
+```
+
+
+And then, I filtered BTS CHN data.
+
+```{r}
+## psychological development stages in BTS
+### psychological development
+BTS_age_PsyStages_CHN_general <- BTS_age_PsyStages %>% 
+  dplyr::filter(ISO3 == "CHN" & Target_Population != 1) %>% 
+  dplyr::count(ageBins) %>% 
+  dplyr::mutate(Proportion = n/sum(n)*100,
+                Data_Source = "BTS Chinese")
+
+sum(BTS_age_PsyStages_CHN_general$Proportion) 
+
+
+
+## 10-year-old segment in BTS
+BTS_age_interval10_CHN_general <- BTS_age_interval10 %>% 
+  dplyr::filter(ISO3 == "CHN" & Target_Population != 1) %>% 
+  dplyr::select(1,5) %>% 
+  dplyr::count(ageBins) %>% 
+  dplyr::mutate(Proportion = n/sum(n)*100,
+                Data_Source = "BTS Chinese") 
+
+sum(BTS_age_interval10_CHN_general$Proportion)
+```
+
+
+Next, I Combined two CHN data to Bayesian multinomial test in two different classifications (PsyStages and 10-year-old). One is PsyStages.
+```{r}
+## general population 
+H1_PsyStages_bayes_general <- Sim_Journal_age_PsyStages3_general %>% 
+  dplyr::rename(n = 2) %>% 
+  dplyr::mutate(Proportion = n/sum(n)*100,
+                Data_Source = "Journal") %>% 
+  bind_rows(BTS_age_PsyStages_CHN_general) %>% 
+  dplyr::select(-2) %>% 
+  tidyr::pivot_wider(names_from = Data_Source, values_from = Proportion)
+## two data sum both 100 ##
+
+H1_BF_PsyStages_general <- BayesMultiNomial(dataset = H1_PsyStages_bayes_general,
+                                          factor = "ageBins",
+                                          observed = "BTS Chinese",
+                                          expected = "Journal")
+```
+For age (Psychological stages) with general population, there is difference between BTS and Chinese papers, $Log(BF_{a0})$ = `r H1_BF_PsyStages_general$BF$LogBFa0`.
+
+
+The other is interval10.
+```{r}
+## general population 
+H1_interval10_bayes_general <- Sim_Journal_age_interval103_general %>% 
+  dplyr::rename(n = 2) %>%
+  dplyr::mutate(Proportion = n/sum(n)*100,
+                Data_Source = "Journal") %>% 
+  bind_rows(BTS_age_interval10_CHN_general) %>%
+  dplyr::select(-2) %>% 
+  tidyr::pivot_wider(names_from = Data_Source, values_from = Proportion)
+
+# sum(H1_interval10_bayes_general$Journal)  
+# sum(H1_interval10_bayes_general$`BTS Chinese`)
+
+
+H1_BF_interval10_general <- BayesMultiNomial(dataset = H1_interval10_bayes_general,
+                                          factor = "ageBins",
+                                          observed = "BTS Chinese",
+                                          expected = "Journal")
+```
+
+
+I also found extreme evidence support $H_a$ for another age category,the Bayesian multinomial test shows $Log(BF_{a0})$ = `r H1_BF_interval10_general$BF$LogBFa0`.
+
+
+
+## Test the 2nd hypothesis
+
+### Age
+In addition, I calculated the bayes factor.
+process the data of Census 6th for exploration analyse.
+```{r}
+Census6_age <- df_census6 %>% 
+  dplyr::rename(Age = 1, n = 2) %>% 
+  dplyr::select(Age,n) %>% 
+  dplyr::slice(7:126) %>%  ## select agebins rows
+  dplyr::filter(!grepl("岁",Age)) %>% 
+  dplyr::mutate(Age = as.numeric(Age),
+                n = as.numeric(n),
+                n = ifelse(Age == "99",n+35934,n))  ## include 100 years old and above
+
+
+## PsyStages
+Census6_age_PsyStages <- Census6_age %>% 
+  dplyr::mutate(ageBins = cut(Age,
+                                 breaks = c(-Inf, 17.5, 25.5, 40.5, 59.5, Inf),
+                                 labels = c("<=17","18~25","26~40", "41~59", ">=60"),
+                                 levels = c("<=17","18~25","26~40", "41~59", ">=60"))) %>%
+  dplyr::group_by(ageBins) %>% 
+  dplyr::summarise(n = sum(n)) %>%
+  dplyr::mutate(Proportion = n/sum(n)*100) %>% 
+  dplyr::ungroup() %>% 
+  dplyr::mutate(Data_Source = "Census6")
+
+sum(Census6_age_PsyStages$Proportion)
+
+
+## interval10
+Census6_age_interval10 <- Census6_age %>% 
+  dplyr::mutate(ageBins = cut(Age,
+                               breaks = c(-Inf, 9.5, 19.5, 29.5, 39.5, 49.5, 59.5, Inf),
+                               labels = c("<=9","10~19","20~29", "30~39", "40~49", "50~59", ">=60"),
+                               levels = c("<=9","10~19","20~29", "30~39", "40~49", "50~59", ">=60"))) %>% 
+  dplyr::group_by(ageBins) %>% 
+  dplyr::summarise(n = sum(n)) %>%
+  dplyr::mutate(Proportion = n/sum(n)*100) %>% 
+  dplyr::ungroup() %>% 
+  dplyr::mutate(Data_Source = "Census6")
+
+sum(Census6_age_interval10$Proportion)
+
+```
+
+
+```{r}
+# Firstly, I process Census data for the following analysis.
+## process census data.
+Census7_age <- df_census7 %>%
+  dplyr::rename(ageBins = 1, n = 2) %>% 
+  dplyr::slice(9:145) %>% 
+  dplyr::filter(ageBins != "" & !grepl("岁",ageBins)) %>% 
+  dplyr::select(1,2) %>% 
+  dplyr::mutate_at(vars(1:2),as.numeric) %>% 
+  dplyr::mutate(n = ifelse(ageBins == "99", n+118866,n))  ## include 100 years old and above
+
+## PsyStages
+Census7_age_PsyStages <- Census7_age %>% 
+  dplyr::mutate(ageBins = cut(ageBins,
+                                 breaks = c(-Inf, 17.5, 25.5, 40.5, 59.5, Inf),
+                                 labels = c("<=17","18~25","26~40", "41~59", ">=60"),
+                                 levels = c("<=17","18~25","26~40", "41~59", ">=60"))) %>% 
+  dplyr::group_by(ageBins) %>% 
+  dplyr::summarise(n = sum(n)) %>%
+  dplyr::mutate(Proportion = n/sum(n)*100) %>% 
+  dplyr::ungroup() %>% 
+  dplyr::mutate(Data_Source = "Census7")
+
+sum(Census7_age_PsyStages$Proportion)
+
+
+## interval10
+Census7_age_interval10 <- Census7_age %>% 
+  dplyr::mutate(ageBins = cut(ageBins,
+                               breaks = c(-Inf, 9.5, 19.5, 29.5, 39.5, 49.5, 59.5, Inf),
+                               labels = c("<=9","10~19","20~29", "30~39", "40~49", "50~59", ">=60"),
+                               levels = c("<=9","10~19","20~29", "30~39", "40~49", "50~59", ">=60"))) %>% 
+  dplyr::group_by(ageBins) %>% 
+  dplyr::summarise(n = sum(n)) %>%
+  dplyr::mutate(Proportion = n/sum(n)*100) %>% 
+  dplyr::ungroup() %>% 
+  dplyr::mutate(Data_Source = "Census7")
+
+sum(Census7_age_PsyStages$Proportion)
+
+
+## For target population, I need combine two source data firstly.
+## PsySatges
+Sim_Journal_age_PsyStages3_general_prop <- Sim_Journal_age_PsyStages3_general %>% 
+  dplyr::rename(n =2)
+
+
+H2_age_Psystages_bayes_general <- bind_rows(BTS_age_PsyStages_CHN_general,Sim_Journal_age_PsyStages3_general_prop) %>% 
+  dplyr::select(1:2) %>% 
+  dplyr::group_by(ageBins) %>% 
+  dplyr::summarise(n = sum(n)) %>% 
+  dplyr::mutate(Proportion = n/sum(n)*100,
+                Data_Source = "Chinese participants") %>% 
+  dplyr::add_row(Census7_age_PsyStages) %>% 
+  dplyr::select(-2) %>% 
+  tidyr::pivot_wider(names_from = Data_Source,values_from = Proportion)
+
+sum(H2_age_Psystages_bayes_general$`Chinese participants`) 
+
+
+## interval10
+Sim_Journal_age_interval103_general_prop <-  Sim_Journal_age_interval103_general %>% 
+  dplyr::rename(n = 2)
+
+H2_age_inteval10_bayes_general <- bind_rows(BTS_age_interval10_CHN_general,Sim_Journal_age_interval103_general_prop) %>% 
+  dplyr::select(1:2) %>% 
+  dplyr::group_by(ageBins) %>% 
+  dplyr::summarise(n = sum(n)) %>% 
+  dplyr::mutate(Proportion = n/sum(n)*100,
+                Data_Source = "Chinese participants") %>% 
+  dplyr::add_row(Census7_age_interval10) %>% 
+  dplyr::select(-2) %>% 
+  tidyr::pivot_wider(names_from = Data_Source,values_from = Proportion)
+
+sum(H2_age_inteval10_bayes_general$`Chinese participants`) 
+
+
+## calculate bayes factor
+H2_BF_age_Psystages_general <- BayesMultiNomial(dataset = H2_age_Psystages_bayes_general,
+                              factor = "ageBins",
+                              observed = "Chinese participants",
+                              expected = "Census7")
+
+
+H2_BF_age_interval10_general <- BayesMultiNomial(dataset = H2_age_inteval10_bayes_general,
+                              factor = "ageBins",
+                              observed = "Chinese participants",
+                              expected = "Census7")
+```
+
+
+For age within general population, I found the Bayesian multinomial test shows extreme evidence in foavor of $H_a$. PsyStages and interval10 are $Log(BF_{a0})$ = `r H2_BF_age_Psystages_general$BF$LogBFa0` and $Log(BF_{a0})$ = `r H2_BF_age_interval10_general$BF$LogBFa0` respectively.
+
+
+
+## Test the 3rd hypothesis
+
+### Age
+
+I processed age data. Similarity, I processed age data in two classification. The one is PsyStages.
+```{r}
+## filter > 30
+BTS_Psystages_allcountry_filter <-  BTS_age_PsyStages %>% 
+  dplyr::filter(Article_Id != "Lucca_et_al_2024") %>%  ## filter target population is a and 3
+  dplyr::group_by(ISO3) %>% 
+  dplyr::summarise(n=n()) %>% 
+  dplyr::filter(n > 30) %>% 
+  dplyr::ungroup() %>% 
+  dplyr::pull(ISO3)
+
+
+BTS_Psystages_allcountry <- BTS_age_PsyStages %>% 
+  dplyr::filter(ISO3 %in% BTS_Psystages_allcountry_filter) %>% 
+  dplyr::filter(ISO3 != "CHN") %>% ## drop Chinese data
+  dplyr::group_by(ISO3,ageBins) %>% 
+  dplyr::summarise(n=n()) %>% 
+  dplyr::mutate(Proportion = n/sum(n)*100) %>% 
+  dplyr::ungroup()
+
+
+## calculate total sum
+BTS_Psystages_allcountry_sum_prop <- BTS_Psystages_allcountry %>% 
+  dplyr::group_by(ISO3) %>% 
+  dplyr::summarise(sum = sum(Proportion)) %>% 
+  dplyr::ungroup()
+
+
+## Add Chinese data
+Journal_BTS_PsyStages_CHN <- H2_age_Psystages_bayes_general %>% 
+  dplyr::mutate(ISO3 = "CHN") %>% 
+  dplyr::rename(Proportion = `Chinese participants`) %>% 
+  dplyr::select(-Census7)
+
+sum(Journal_BTS_PsyStages_CHN$Proportion)
+
+
+## Combine data
+H3_PsyStages <- dplyr::bind_rows(BTS_Psystages_allcountry,Journal_BTS_PsyStages_CHN)
+
+# table(H3_PsyStages$ageBins)
+
+## Set factor
+H3_PsyStages_factor <- H3_PsyStages %>% 
+  dplyr::filter(ageBins == "18~25") %>% 
+  dplyr::arrange(Proportion) %>% 
+  dplyr::pull(ISO3)
+
+## Process WEIRD
+H3_PsyStages2 <- H3_PsyStages %>% 
+  dplyr::left_join(WEIRD, by = c("ISO3" = "iso3c")) %>% 
+  dplyr::mutate(WEIRD = ifelse(ISO3 == "XKX","WEIRD",WEIRD)) %>%
+  dplyr::mutate(ISO3 = factor(ISO3, levels = H3_PsyStages_factor)) %>% 
+  dplyr::filter(!is.na(ageBins)) %>% 
+  dplyr::rename(`Age bins` = 2)
+
+
+## The prop of 18~25 more than 60%
+H3_PsyStages2_more60 <- H3_PsyStages2 %>% 
+  dplyr::filter(`Age bins` == "18~25") %>% 
+  dplyr::filter(Proportion > 60)
+```
+
+
+And I visualized age data (PsyStages) for all countries in BTS.
+```{r}
+H3_Fig_PsyStages <- ggplot(H3_PsyStages2, aes(x=Proportion, y=ISO3, fill=`Age bins`)) +
+  geom_col(alpha = .75)+
+  labs(y="Countries/Regions") + 
+   scale_fill_discrete(label=c("<=17", "18~25", "26~40", "41~59",">=60" )) +
+  theme_classic()+
+  #guides(y="axis_nested") +
+  theme(legend.title = element_text(size = 15,family = "serif"),
+        axis.title= element_text(size = 15,family = "serif"),
+        axis.text = element_text(size = 10,family = "serif"),
+        strip.text = element_text(size = 15,family = "serif"),
+        strip.background = element_rect(fill = NA,color = NA),
+        panel.border = element_rect(fill = NA,color = "black")) +
+  scale_x_continuous(breaks = seq(0, 100, by = 10)) +
+  facet_wrap(~ WEIRD, scales = "free",
+             labeller = as_labeller(c("Non_WEIRD" = "Non-WEIRD", "WEIRD" = "WEIRD"))) +
+  scale_fill_okabe_ito()
+
+
+H3_Fig_PsyStages
+```
+
+
+The other is 10-year-old.
+```{r}
+## Filter > 30
+BTS_interval10_allcountry_filter <-  BTS_age_interval10 %>% 
+  dplyr::filter(Article_Id != "Lucca_et_al_2024") %>%  ## filter target population is a and 3
+  dplyr::group_by(ISO3) %>% 
+  dplyr::summarise(n=n()) %>% 
+  dplyr::filter(n > 30) %>% 
+  dplyr::ungroup() %>% 
+  dplyr::pull(ISO3)
+
+
+BTS_interval10_allcountry <- BTS_age_interval10 %>% 
+  dplyr::filter(ISO3 %in% BTS_interval10_allcountry_filter) %>% 
+  dplyr::filter(ISO3 != "CHN") %>%  ## drop Chinese data
+  dplyr::group_by(ISO3,ageBins) %>% 
+  dplyr::summarise(n=n()) %>% 
+  dplyr::mutate(Proportion = n/sum(n)*100) %>% 
+  dplyr::ungroup()
+
+## ## calculate total sum
+BTS_interval10_allcountry_sum_prop <- BTS_interval10_allcountry %>% 
+  dplyr::group_by(ISO3) %>% 
+  dplyr::summarise(sum = sum(Proportion)) %>% 
+  dplyr::ungroup()
+
+
+## Add Chinese data
+Journal_BTS_interval10_CHN <- H2_age_inteval10_bayes_general %>%
+  dplyr::mutate(ISO3 = "CHN") %>% 
+  dplyr::rename(Proportion = `Chinese participants`) %>% 
+  dplyr::select(-Census7)
+
+
+## Combine data
+H3_interval10 <- bind_rows(BTS_interval10_allcountry,Journal_BTS_interval10_CHN)
+
+
+## Set factor
+H3_interval10_factor <- H3_interval10 %>%
+   dplyr::filter(ageBins == "10~19") %>% 
+  dplyr::arrange(Proportion) %>% 
+  dplyr::pull(ISO3)
+
+
+## Process WEIRD
+H3_interval10 <- H3_interval10 %>% 
+  dplyr::left_join(WEIRD, by = c("ISO3" = "iso3c")) %>% 
+  dplyr::mutate(WEIRD = ifelse(ISO3 == "XKX","WEIRD",WEIRD)) %>%
+  dplyr::mutate(ISO3 = factor(ISO3, levels = H3_interval10_factor)) %>% 
+  dplyr::filter(!is.na(ageBins) & !is.na(ISO3)) %>% 
+  dplyr::rename(`Age bins` = 2)
+
+
+## each countries the max agebins
+H3_interval10_max_agebins <-  H3_interval10 %>% 
+  dplyr::group_by(ISO3) %>% 
+  dplyr::mutate(Rank = dense_rank(desc(Proportion))) %>% 
+  dplyr::filter(Rank == 1) 
+
+# table(H3_interval10_max_agebins$ageBins)
+```
+
+
+and I visualized age data (interval10) of all countries in BTS.
+```{r}
+H3_Fig_interval10 <- ggplot(H3_interval10, aes(x=Proportion, y=ISO3, fill=`Age bins`)) +
+  geom_col(alpha = .75)+
+  labs(y="Countries/Regions") + 
+   scale_fill_discrete(label=c("<=9","10~19","20~29", "30~39", "40~49", "50~59", ">=60")) +
+  theme_classic()+
+  #guides(y="axis_nested") +
+  theme(legend.title = element_text(size = 15,family = "serif"),
+        axis.title= element_text(size = 15,family = "serif"),
+        axis.text = element_text(size = 10,family = "serif"),
+        strip.text = element_text(size = 15,family = "serif"),
+        strip.background = element_rect(fill = NA,color = NA),
+        panel.border = element_rect(fill = NA,color = "black")) +
+  scale_x_continuous(breaks = seq(0, 100, by = 10)) +
+  facet_wrap(~ WEIRD, scales = "free",
+              labeller = as_labeller(c("Non_WEIRD" = "Non-WEIRD", "WEIRD" = "WEIRD")))+
+  scale_fill_okabe_ito() 
+
+
+H3_Fig_interval10
+```
+
+
+After the visualization of complete, I calculated BF. Firstly I defined a function to calculating BF for multiple countries.
+```{r}
+# create a new variable to store the BF values
+Func_BFpairs <- function(df, countries_order, prop_name){
+  
+  # create a temp variable for storing 
+  BF_mult_tmp <- data.frame(matrix(nrow = 0, ncol = 5))
+  colnames(BF_mult_tmp) <- c("Observed", "Expected", "Log(BFa0)_NonInform", "BFa0_NonInform", "BF0a_NonInform")
+  
+  for (ii in seq(length(countries_order))){
+    country <- countries_order[ii]
+    if (country != "CHN"){
+      df_tmp <- df %>% dplyr::select(prop_name, one_of(country), "CHN")
+      
+      BF_tmp <- BayesMultiNomial(dataset = df_tmp, 
+                                 factor = prop_name, observed = country, expected = "CHN")
+      
+      BF_mult_tmp[ii,] <- c(as.character(country), "CHN", 
+                            BF_tmp$BF$LogBFa0, BF_tmp$BF$BFa0, BF_tmp$BF$BF0a)
+    } 
+  }
+  
+  countries_order_age <- BF_mult_tmp %>% 
+    tidyr::drop_na() %>%
+    dplyr::mutate(`Log(BFa0)_NonInform` = as.numeric(`Log(BFa0)_NonInform`)) %>%
+    dplyr::arrange(`Log(BFa0)_NonInform`) %>%
+    dplyr::pull(Observed)
+  
+  BF_mult_p_tmp <- BF_mult_tmp %>%
+    tidyr::drop_na() %>%
+    dplyr::select(1,2,3) %>%
+    dplyr::mutate(Countries = factor(Observed, levels = countries_order_age),
+                  `Log(BFa0)_NonInform` = as.numeric(`Log(BFa0)_NonInform`)) 
+  
+  return(BF_mult_p_tmp)
+}
+```
+
+
+Third, I calculted age BF in two classification. In this part, I calculated BF for this two categories.
+
+PsyStages
+```{r}
+## PsyStages
+H3_BF_PsyStages <- H3_PsyStages2 %>% 
+  dplyr::select(ISO3,`Age bins`,Proportion) %>%
+  dplyr::filter(!is.na(ISO3)) %>% 
+  dplyr::rename(Countries = 1)
+
+table(H3_BF_PsyStages$`Age bins`)
+
+H3_BF_PsyStages_factor <- H3_BF_PsyStages %>% 
+  dplyr::filter(`Age bins` == "18~25") %>%
+  dplyr::arrange(Proportion) %>% 
+  dplyr::pull(Countries)
+
+
+ 
+H3_BF_PsyStages <- H3_BF_PsyStages %>%  
+  dplyr::mutate(Countries = factor(Countries, 
+                                             levels = H3_BF_PsyStages_factor)) %>%  
+  tidyr::pivot_wider(names_from = "Countries",values_from = "Proportion") %>%
+  dplyr::mutate(across(2:last_col(), ~ifelse(is.na(.), 0, .))) %>%
+  Func_BFpairs(countries_order = H3_BF_PsyStages_factor,
+               prop_name = "Age bins") %>% 
+  dplyr::rename("Countries/Regions" = "Countries")
+
+# sum(H3_BF_PsyStages$AGO,na.rm = TRUE) ## 0
+
+## moderate evidence support H0
+H3_BF_PsyStages_supportH0 <- H3_BF_PsyStages %>% 
+  dplyr::filter(`Log(BFa0)_NonInform` < log(1/6))
+
+H3_BF_PsyStages_supportH0
+```
+
+
+interval10
+```{r}
+H3_BF_interval10  <- H3_interval10 %>% 
+  dplyr::select(ISO3,`Age bins`,Proportion) %>% 
+  dplyr::rename(Countries = 1)
+
+
+H3_BF_interval10_factor <- H3_BF_interval10 %>% 
+   dplyr::filter(`Age bins` == "10~19") %>%
+  dplyr::arrange(Proportion) %>% 
+  dplyr::pull(Countries)
+
+
+table(H3_BF_interval10$`Age bins`)
+
+
+H3_BF_interval10 <- H3_BF_interval10 %>% 
+  dplyr::mutate(Countries = factor(Countries, 
+                                   levels = H3_BF_interval10_factor)) %>% 
+  tidyr::pivot_wider(names_from = "Countries",values_from = "Proportion") %>%
+  dplyr::mutate(across(2:last_col(), ~ifelse(is.na(.), 1, .))) %>%
+  Func_BFpairs(countries_order = H3_BF_PsyStages_factor,
+               prop_name = "Age bins")%>% 
+  dplyr::rename("Countries/Regions" = "Countries")
+
+
+## moderate evidence support H0
+H3_BF_interval10_supportH0 <- H3_BF_interval10 %>% 
+  dplyr::filter(`Log(BFa0)_NonInform` < log(1/6))
+
+H3_BF_interval10_supportH0
+```
+
+
+and I visualized PsyStages BF at first.
+```{r warning=FALSE}
+H3_Fig_BF_PsyStages <- ggplot(H3_BF_PsyStages, aes( x = `Log(BFa0)_NonInform`, 
+                                                    y = `Countries/Regions`)) +
+  geom_point() +
+  scale_color_grey() +
+  xlim(-15,80) +
+  scale_y_discrete(limits=rev) +
+  geom_vline(xintercept = c(log(1/10), log(1/6), 0, log(6), log(10)), 
+             colour = c("orange", "#D55E00", "black", "deepskyblue","blue"), 
+             linetype=c("longdash", "longdash", "solid", "longdash","longdash")) + 
+  geom_text(aes(x=log(10), label="\nStrong evidence for Ha", y = 23), colour="blue", alpha = 0.7, 
+            angle=90, text=element_text(size=10)) +
+  geom_text(aes(x=log(6)+1, label="Moderate evidence for Ha\n", y = 23), colour="deepskyblue", alpha = 0.7, 
+            angle=90, text=element_text(size=10)) + ## add 1.2 avoid label overlap
+  geom_text(aes(x=log(1/6)-1, label="\nModerate evidence for H0", y = 23), colour="#D55E00", alpha = 0.7, 
+            angle=90, text=element_text(size=10)) +
+  geom_text(aes(x=log(1/10), label="Strong evidence for H0\n", y = 23), colour="orange", alpha = 0.7, 
+            angle=90, text=element_text(size=10))  +
+  xlab("Log(BFa0)")+
+  theme_bw() +
+        theme(panel.grid.major = element_blank(),
+              panel.grid.minor = element_blank(),
+              panel.background = element_blank(),
+              panel.border = element_blank(),
+              text = element_text(family='Times'),
+              axis.text.x = element_text (size = 6, color = 'black',  hjust = 1),
+              axis.text.y = element_text (size = 6, color = 'black'),
+              plot.title = element_text(lineheight=.6, face="bold", size = 18, margin=margin(0,0,20,0)),
+              axis.text = element_text (size = 10, color = 'black'),
+              axis.title = element_text (size = 16),
+              axis.title.x = element_text (size = 16),
+              axis.title.y = element_text( size = 16),
+              axis.line.x = element_line(color='black', size = 1),    
+              axis.line.y = element_line(color='black', size = 1))
+
+H3_Fig_BF_PsyStages
+```
+
+
+Then I visualized another category.
+```{r warning=FALSE}
+H3_Fig_BF_interval10 <- ggplot(H3_BF_interval10, 
+                            aes( x = `Log(BFa0)_NonInform`, y = `Countries/Regions`)) +
+  geom_point() +
+  scale_color_grey() +
+  xlim(-15,80) +
+  scale_y_discrete(limits=rev) +
+  geom_vline(xintercept = c(log(1/10), log(1/6), 0, log(6), log(10)), 
+             colour = c("orange", "#D55E00", "black", "deepskyblue","blue"), 
+             linetype=c("longdash", "longdash", "solid", "longdash","longdash")) + 
+  geom_text(aes(x=log(10), label="\nStrong evidence for Ha", y = 23), colour="blue", alpha = 0.7, 
+            angle=90, text=element_text(size=10)) +
+  geom_text(aes(x=log(6)+1, label="Moderate evidence for Ha\n", y = 23), colour="deepskyblue", alpha = 0.7, 
+            angle=90, text=element_text(size=10)) +
+  geom_text(aes(x=log(1/6)-1, label="\nModerate evidence for H0", y = 23), colour="#D55E00", alpha = 0.7, 
+            angle=90, text=element_text(size=10)) +
+  geom_text(aes(x=log(1/10), label="Strong evidence for H0\n", y = 23), colour="orange", alpha = 0.7, 
+            angle=90, text=element_text(size=10))  +
+  xlab("Log(BFa0)")+
+  theme_bw() +
+        theme(panel.grid.major = element_blank(),
+              panel.grid.minor = element_blank(),
+              panel.background = element_blank(),
+              panel.border = element_blank(),
+              text = element_text(family='Times'),
+              axis.text.x = element_text (size = 6, color = 'black',  hjust = 1),
+              axis.text.y = element_text (size = 6, color = 'black'),
+              plot.title = element_text(lineheight=.8, face="bold", size = 18, margin=margin(0,0,20,0)),
+              axis.text = element_text (size = 6, color = 'black'),
+              axis.title = element_text (size = 16),
+              axis.title.x = element_text (size = 16),
+              axis.title.y = element_text( size = 16),
+              axis.line.x = element_line(color='black', size = 1),    
+              axis.line.y = element_line(color='black', size = 1))
+
+H3_Fig_BF_interval10
+```
